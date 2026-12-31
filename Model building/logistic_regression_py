@@ -1,0 +1,177 @@
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split, GridSearchCV
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
+from sklearn.metrics import classification_report, accuracy_score
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler, FunctionTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.feature_extraction.text import CountVectorizer
+
+# Load data
+df = pd.read_csv("realistic_early_disease.csv")
+
+# Fill NaN in text columns to avoid errors during splitting
+df["Symptoms"] = df["Symptoms"].fillna("No symptoms")
+df["Allergies"] = df["Allergies"].fillna("None")
+df["Comorbidity Flags"] = df["Comorbidity Flags"].fillna("No Flags")
+
+features = [
+    "Gender", "Age", "Profession", "BMI",
+    "Geographic Location Exposure",
+    "Hemoglobin", "RBC", "WBC", "AST", "ALT",
+    "Cholesterol", "Spirometry (%)", "Creatinine",
+    "Glucose", "Lipase", "Troponin",
+    "Symptoms", "Family History",
+    "Smoking Status", "Alcohol Use",
+    "Activity Level", "Allergies",
+    "Comorbidity Flags"
+]
+
+target = "Disease"
+
+# Define feature groups
+categorical_features = [
+    "Gender", "BMI", "Family History",
+    "Smoking Status", "Alcohol Use", "Activity Level",
+    "Profession", "Geographic Location Exposure"
+]
+
+numerical_features = [
+    "Age", "Hemoglobin", "RBC", "WBC",
+    "AST", "ALT", "Cholesterol",
+    "Spirometry (%)", "Creatinine",
+    "Glucose", "Lipase", "Troponin"
+]
+
+text_features = ["Symptoms", "Allergies", "Comorbidity Flags"]
+
+# Split data
+X = df[features]
+y = df[target]
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y,
+    test_size=0.2,
+    random_state=42,
+    stratify=y
+)
+
+# Custom transformer to handle multi-label text columns using CountVectorizer
+# We need to wrap CountVectorizer to work within ColumnTransformer for multiple columns
+class MultiLabelEncoder:
+    def __init__(self, max_features=10):
+        self.max_features = max_features
+        self.vectorizers = {}
+
+    def fit(self, X, y=None):
+        # X is a DataFrame with multiple columns here
+        if isinstance(X, pd.DataFrame):
+            for col in X.columns:
+                # Treat comma-separated values as tokens
+                cv = CountVectorizer(tokenizer=lambda x: x.split(', '), max_features=self.max_features, token_pattern=None)
+                cv.fit(X[col].astype(str))
+                self.vectorizers[col] = cv
+        return self
+
+    def transform(self, X):
+        if isinstance(X, pd.DataFrame):
+            output = []
+            for col in X.columns:
+                if col in self.vectorizers:
+                    res = self.vectorizers[col].transform(X[col].astype(str)).toarray()
+                    output.append(res)
+            if output:
+                return np.hstack(output)
+        return np.array([])
+
+# Create preprocessing pipelines
+numeric_transformer = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="median")),
+    ("scaler", StandardScaler())
+])
+
+categorical_transformer = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="most_frequent")),
+    ("encoder", OneHotEncoder(handle_unknown="ignore", drop="first"))
+])
+
+# Use FunctionTransformer to wrap our custom logic or just use a custom class compatible with sklearn
+# Since ColumnTransformer expects transformers to act on specific columns:
+
+preprocessor = ColumnTransformer(
+    transformers=[
+        ("num", numeric_transformer, numerical_features),
+        ("cat", categorical_transformer, categorical_features),
+        # We process text features separately or together. 
+        # For simplicity in this script, let's treat each text col with a separate CountVectorizer 
+        # (This is more verbose but standard sklearn)
+        ("sym", CountVectorizer(tokenizer=lambda x: x.split(', '), token_pattern=None, max_features=15), "Symptoms"),
+        ("alg", CountVectorizer(tokenizer=lambda x: x.split(', '), token_pattern=None, max_features=10), "Allergies"),
+        ("com", CountVectorizer(tokenizer=lambda x: x.split(', '), token_pattern=None, max_features=10), "Comorbidity Flags"),
+    ]
+)
+
+# Define models to test
+models = {
+    "Random Forest (Baseline)": {
+        "model": RandomForestClassifier(class_weight="balanced", random_state=42, n_jobs=1),
+        "param_grid": {
+            "classifier__n_estimators": [200],
+            "classifier__max_depth": [20],
+        }
+    },
+    "HistGradientBoosting": {
+        "model": HistGradientBoostingClassifier(random_state=42, class_weight="balanced"),
+        "param_grid": {
+            "classifier__max_iter": [100, 200, 300],
+            "classifier__learning_rate": [0.05, 0.1, 0.2],
+            "classifier__max_depth": [5, 10, None],
+            "classifier__l2_regularization": [0.0, 1.0]
+        }
+    }
+}
+
+best_model_overall = None
+best_score_overall = 0
+best_name_overall = ""
+
+print(f"{'Model':<30} | {'Best Params':<50} | {'Test Accuracy'}")
+print("-" * 95)
+
+for name, config in models.items():
+    print(f"Training {name}...", end="\r")
+    pipeline = Pipeline(steps=[
+        ("preprocessor", preprocessor),
+        ("classifier", config["model"])
+    ])
+    
+    grid = GridSearchCV(
+        pipeline,
+        config["param_grid"],
+        cv=5,
+        scoring="accuracy",
+        n_jobs=1
+    )
+    
+    grid.fit(X_train, y_train)
+    
+    y_pred = grid.best_estimator_.predict(X_test)
+    accuracy = accuracy_score(y_test, y_pred)
+    
+    print(f"{name:<30} | {str(grid.best_params_):<50} | {accuracy:.4f}")
+    
+    if accuracy > best_score_overall:
+        best_score_overall = accuracy
+        best_model_overall = grid.best_estimator_
+        best_name_overall = name
+
+print("\n" + "="*60)
+print(f"Best Model: {best_name_overall} with Accuracy: {best_score_overall:.4f}")
+print("="*60)
+
+print("\nDetailed Classification Report for Best Model:")
+y_final_pred = best_model_overall.predict(X_test)
+print(classification_report(y_test, y_final_pred))
